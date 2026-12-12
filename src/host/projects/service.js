@@ -123,6 +123,9 @@ export function assertUsableName(name) {
  * @param {() => Promise<Map<string, number>>} [options.workerLastUsedAt] - worker 的
  *   最后使用时刻（登记表的 `lastUsedAt`）。给了就按它倒序列出项目下的 worker；
  *   没给时保持会话库顺序。
+ * @param {() => Promise<Map<string, string>>} [options.workerParents] - worker 会话
+ *   id 到派它的父会话 id（登记表的 `parentSessionId`）。给了就按父会话归组：一个
+ *   目录挂多个项目时只有它能分清 worker 是谁派的；没给时退回按目录归组。
  * @param {(change: { projectId: string }) => Promise<void>} [options.onLeaderReplaced] -
  *   换 leader 成功后的接管动作（派工归属与未投递通知改投新会话）。参数只给项目 id：
  *   接管要按**当前落盘记录**算退役集与接手方，两次并发换人不至于各按自己那次写。
@@ -136,6 +139,7 @@ export function createProjectService({
   sessionExists,
   isWorkerSession,
   workerLastUsedAt,
+  workerParents,
   onLeaderReplaced,
   logger = () => {},
 }) {
@@ -428,12 +432,13 @@ export function createProjectService({
     /**
      * 解析某个会话所属的项目。
      *
-     * 判据两条，先命中先用：
+     * 判据三条，先命中先用：
      *
      * - **leader 会话** → 项目注册表里的那条指针（`leaderSessionId`）；
+     * - **worker 会话** → 登记表里派它的父会话，再按上面的指针落到项目。worker 的
+     *   cwd 就是项目目录，但一个目录可以挂多个项目，目录分不出是谁派的；
      * - **其它会话** → 会话 cwd 的 canonical 路径与项目目录的 canonical 路径相等。
-     *   worker 会话的 cwd 就是项目目录，用户在项目目录里手动开的会话也是——它们
-     *   做的都是这个项目的事。
+     *   用户在项目目录里手动开的会话也是——它们做的都是这个项目的事。
      *
      * 会话 cwd 从宿主的会话注册表读（`sessions.get(id).header.cwd`）。读不到就
      * 明确说「不归属任何项目」，不猜：把卡挂到猜出来的项目上，比不挂更难查。
@@ -454,6 +459,16 @@ export function createProjectService({
       if (leader?.projectId !== undefined) {
         const project = await store.get(leader.projectId)
         if (project !== undefined) return summarizeProject(project)
+      }
+      // 不是 worker 时不读登记表：那是每次建卡都要付的一次读盘，而普通会话多数。
+      if (isWorkerSession(sessionId)) {
+        const parents = typeof workerParents === 'function' ? await workerParents() : undefined
+        const parentId = parents?.get(sessionId)
+        const owner = typeof parentId === 'string' ? leaderIndex.get(parentId) : undefined
+        if (owner?.projectId !== undefined) {
+          const project = await store.get(owner.projectId)
+          if (project !== undefined) return summarizeProject(project)
+        }
       }
       const cwd = ctx.get('sessions')?.get?.(sessionId)?.header?.cwd
       if (typeof cwd !== 'string' || cwd === '') return undefined
@@ -638,6 +653,8 @@ export function createProjectService({
         sessions,
         canonicalize,
         isWorkerSession,
+        // 父会话指针是 worker 归属的首选判据；登记表读不到时按目录兜底。
+        workerParents: typeof workerParents === 'function' ? await workerParents() : undefined,
       })
       // 项目树按「最近被使用」排 worker：登记表是这份时间的真源，会话库只给创建
       // 顺序。排序只动 worker，退役 leader 随后按原顺序接在它们后面。

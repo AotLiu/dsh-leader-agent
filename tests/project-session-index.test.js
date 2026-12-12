@@ -433,3 +433,101 @@ test('退役会话已从会话库消失时不再列出', async () => {
 
   assert.deepEqual(await service.sessionsByProject(), [])
 })
+
+test('同一目录下两个项目按派工的 leader 分开 worker', async () => {
+  // 目录判据在这里只能判给先注册的项目——两个项目的 worker 都跑在同一个目录里，
+  // 只有登记表的父会话指针分得清谁派了谁。
+  const grouped = await groupSessionsByProject({
+    projects: [
+      { id: 'p1', directory: '/repo', leaderSessionId: 'leader-1' },
+      { id: 'p2', directory: '/repo', leaderSessionId: 'leader-2' },
+    ],
+    sessions: [
+      { id: 'worker-1', cwd: '/repo' },
+      { id: 'worker-2', cwd: '/repo' },
+    ],
+    canonicalize: createFakeCanonicalizer({}),
+    isWorkerSession: () => true,
+    workerParents: new Map([['worker-1', 'leader-1'], ['worker-2', 'leader-2']]),
+  })
+  assert.deepEqual(grouped.get('p1'), ['worker-1'])
+  assert.deepEqual(grouped.get('p2'), ['worker-2'])
+})
+
+test('父会话是退役 leader 时仍归该项目', async () => {
+  // 换 leader 之前派出去的工仍属这个项目；改绑动作没跑完时父会话还指着退役者。
+  const grouped = await groupSessionsByProject({
+    projects: [{
+      id: 'p1',
+      directory: '/repo',
+      leaderSessionId: 'leader-new',
+      retiredLeaderSessionIds: ['leader-old'],
+    }],
+    sessions: [{ id: 'worker-1', cwd: '/repo' }],
+    canonicalize: createFakeCanonicalizer({}),
+    isWorkerSession: () => true,
+    workerParents: new Map([['worker-1', 'leader-old']]),
+  })
+  assert.deepEqual(grouped.get('p1'), ['worker-1'])
+})
+
+test('父会话不属于任何项目时按目录兜底', async () => {
+  // 登记表里有记录但父会话已不在任何项目上（项目被删后重建等）：目录仍能兜住归属。
+  const grouped = await groupSessionsByProject({
+    projects: [{ id: 'p1', directory: '/repo', leaderSessionId: 'leader-1' }],
+    sessions: [{ id: 'worker-1', cwd: '/repo' }],
+    canonicalize: createFakeCanonicalizer({}),
+    isWorkerSession: () => true,
+    workerParents: new Map([['worker-1', 'leader-gone']]),
+  })
+  assert.deepEqual(grouped.get('p1'), ['worker-1'])
+})
+
+test('服务按父会话把同一目录下的两个项目分开', async () => {
+  const { home, workspace } = await makeWorkspace()
+  const store = createProjectStore({ home })
+  const factory = createSessionFactory()
+  const sessions = []
+  const service = createProjectService({
+    store,
+    ctx: {
+      get: (key) => (key === 'sessionQuery'
+        ? { listSessions: async () => sessions.map((id) => ({ header: { id, cwd: workspace } })) }
+        : undefined),
+    },
+    createLeaderSession: factory,
+    sessionExists: async () => true,
+    isWorkerSession: (id) => id.startsWith('worker-'),
+    workerParents: async () => new Map([
+      ['worker-alpha', factory.ids[0]],
+      ['worker-beta', factory.ids[1]],
+    ]),
+  })
+  const alpha = await service.create({ directory: workspace, name: 'alpha' })
+  const beta = await service.create({ directory: workspace, name: 'beta' })
+  sessions.push(factory.ids[0], factory.ids[1], 'worker-alpha', 'worker-beta')
+
+  assert.deepEqual(await service.sessionsByProject(), [
+    { projectId: alpha.id, sessionIds: ['worker-alpha'] },
+    { projectId: beta.id, sessionIds: ['worker-beta'] },
+  ])
+})
+
+test('worker 卡片按派它的项目解析归属，不看目录', async () => {
+  // 建卡时按调用方会话判项目：同目录两个项目，worker 必须落到派它的那个。
+  const { home, workspace } = await makeWorkspace()
+  const store = createProjectStore({ home })
+  const factory = createSessionFactory()
+  const service = createProjectService({
+    store,
+    ctx: { get: () => undefined },
+    createLeaderSession: factory,
+    sessionExists: async () => true,
+    isWorkerSession: (id) => id.startsWith('worker-'),
+    workerParents: async () => new Map([['worker-beta', factory.ids[1]]]),
+  })
+  await service.create({ directory: workspace, name: 'alpha' })
+  const beta = await service.create({ directory: workspace, name: 'beta' })
+
+  assert.equal((await service.resolveProjectOfSession('worker-beta'))?.id, beta.id)
+})
