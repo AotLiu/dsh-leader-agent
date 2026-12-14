@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { after, test } from 'node:test'
-import { mkdir, realpath, symlink } from 'node:fs/promises'
+import { mkdir, realpath, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createCanonicalizer, groupSessionsByProject, orderSessionsByLastUsed } from '../src/host/projects/session-index.js'
 import { createProjectStore } from '../src/host/projects/store.js'
 import { createProjectService } from '../src/host/projects/service.js'
+import { createWorkerRegistry } from '../src/host/worker-registry.js'
 import { cleanupTempDirs, makeTempDir } from './helpers/temp-dir.js'
 
 after(cleanupTempDirs)
@@ -530,4 +531,115 @@ test('worker 卡片按派它的项目解析归属，不看目录', async () => {
   const beta = await service.create({ directory: workspace, name: 'beta' })
 
   assert.equal((await service.resolveProjectOfSession('worker-beta'))?.id, beta.id)
+})
+
+test('worker 的父会话是退役 leader 时，建卡归属仍解析到该项目', async () => {
+  const { home, workspace } = await makeWorkspace()
+  const store = createProjectStore({ home })
+  const factory = createSessionFactory()
+  const service = createProjectService({
+    store,
+    ctx: {
+      get: (key) => (key === 'sessions'
+        ? { get: (id) => (id === 'worker-beta' ? { header: { cwd: workspace } } : undefined) }
+        : undefined),
+    },
+    createLeaderSession: factory,
+    sessionExists: async () => true,
+    isWorkerSession: (id) => id === 'worker-beta',
+    workerParents: async () => new Map([['worker-beta', factory.ids[1]]]),
+  })
+  await service.create({ directory: workspace, name: 'alpha' })
+  const beta = await service.create({ directory: workspace, name: 'beta' })
+  await service.loadIndex()
+  const retiredBetaLeader = factory.ids[1]
+  const currentBetaLeader = (await service.replaceLeader(beta.id)).leaderSessionId
+
+  // 退役者仍在 worker 归属表里，但不能重新变成 leader。
+  assert.equal(service.isLeaderSession(retiredBetaLeader), false)
+  assert.equal(service.isLeaderSession(currentBetaLeader), true)
+  const resolved = await service.resolveProjectOfSession('worker-beta')
+  assert.equal(resolved?.name, 'beta')
+  assert.equal(resolved?.id, beta.id)
+})
+
+test('worker 登记表回调失败时，建卡归属与项目树回落目录且不 reject', async () => {
+  const { home, workspace } = await makeWorkspace()
+  const store = createProjectStore({ home })
+  const factory = createSessionFactory()
+  const warnings = []
+  const service = createProjectService({
+    store,
+    ctx: {
+      get: (key) => {
+        if (key === 'sessionQuery') {
+          return { listSessions: async () => [{ header: { id: 'worker-1', cwd: workspace } }] }
+        }
+        if (key === 'sessions') {
+          return { get: (id) => (id === 'worker-1' ? { header: { cwd: workspace } } : undefined) }
+        }
+        return undefined
+      },
+    },
+    createLeaderSession: factory,
+    sessionExists: async () => true,
+    isWorkerSession: (id) => id === 'worker-1',
+    workerParents: async () => { throw new Error('登记表读取失败') },
+    workerLastUsedAt: async () => { throw new Error('登记表读取失败') },
+    logger: (message) => warnings.push(message),
+  })
+  const alpha = await service.create({ directory: workspace, name: 'alpha' })
+  await service.create({ directory: workspace, name: 'beta' })
+
+  assert.equal((await service.resolveProjectOfSession('worker-1'))?.id, alpha.id)
+  assert.deepEqual(await service.sessionsByProject(), [
+    { projectId: alpha.id, sessionIds: ['worker-1'] },
+  ])
+  assert.equal(warnings.filter((message) => message.includes('worker 登记表读取失败')).length, 1)
+})
+
+test('worker 登记表含非对象记录时，归属与汇总回落目录且不 reject', async () => {
+  const { home, workspace } = await makeWorkspace()
+  const store = createProjectStore({ home })
+  const factory = createSessionFactory()
+  const registry = createWorkerRegistry({ home })
+  await mkdir(join(home, 'dsh-leader-agent'), { recursive: true })
+  await writeFile(
+    join(home, 'dsh-leader-agent', 'workers.json'),
+    JSON.stringify({ version: 1, workers: [null, null] }),
+    'utf8',
+  )
+  const warnings = []
+  const service = createProjectService({
+    store,
+    ctx: {
+      get: (key) => {
+        if (key === 'sessionQuery') {
+          return { listSessions: async () => [{ header: { id: 'worker-1', cwd: workspace } }] }
+        }
+        if (key === 'sessions') {
+          return { get: (id) => (id === 'worker-1' ? { header: { cwd: workspace } } : undefined) }
+        }
+        return undefined
+      },
+    },
+    createLeaderSession: factory,
+    sessionExists: async () => true,
+    isWorkerSession: (id) => id === 'worker-1',
+    workerParents: async () => new Map(
+      (await registry.list()).map((record) => [record.childId, record.parentSessionId]),
+    ),
+    workerLastUsedAt: async () => new Map(
+      (await registry.list()).map((record) => [record.childId, record.lastUsedAt]),
+    ),
+    logger: (message) => warnings.push(message),
+  })
+  const alpha = await service.create({ directory: workspace, name: 'alpha' })
+  await service.create({ directory: workspace, name: 'beta' })
+
+  assert.equal((await service.resolveProjectOfSession('worker-1'))?.id, alpha.id)
+  assert.deepEqual(await service.sessionsByProject(), [
+    { projectId: alpha.id, sessionIds: ['worker-1'] },
+  ])
+  assert.equal(warnings.filter((message) => message.includes('worker 登记表读取失败')).length, 1)
 })
